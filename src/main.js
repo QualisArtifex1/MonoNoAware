@@ -4,15 +4,21 @@ const maskCanvas = document.createElement("canvas");
 const maskCtx = maskCanvas.getContext("2d");
 const grainCanvas = document.createElement("canvas");
 const grainCtx = grainCanvas.getContext("2d");
-const brushStampCanvas = document.createElement("canvas");
-const brushStampCtx = brushStampCanvas.getContext("2d");
 const washPatternCanvas = document.createElement("canvas");
 const washPatternCtx = washPatternCanvas.getContext("2d");
 const washMaskCanvas = document.createElement("canvas");
 const washMaskCtx = washMaskCanvas.getContext("2d", { willReadFrequently: true });
+const simCanvas = document.createElement("canvas");
+const simCtx = simCanvas.getContext("2d");
+const sheenCanvas = document.createElement("canvas");
+const sheenCtx = sheenCanvas.getContext("2d");
 const hint = document.querySelector(".hint");
 const paper = document.querySelector(".paper");
 const fudeCursor = document.querySelector(".fude-cursor");
+const verse = document.querySelector(".verse");
+const verseOriginal = document.querySelector(".verse-original");
+const verseTranslation = document.querySelector(".verse-translation");
+const verseAuthor = document.querySelector(".verse-author");
 
 const assetPath = (file) => {
   const baseUrl = import.meta.env?.BASE_URL;
@@ -20,19 +26,60 @@ const assetPath = (file) => {
     ? `${baseUrl}assets/${file}`
     : new URL(`../public/assets/${file}`, import.meta.url).href;
 };
-const revealSources = [
-  "cherry-tree.png",
-  "daoist-pine-sage.png",
-  "daoist-waterfall-hermitage.png",
-  "daoist-crane-lotus.png",
-  "daoist-river-gorge.png",
-  "daoist-moon-gate.png",
-].map(assetPath);
-const revealImages = revealSources.map((source) => {
+// Each painting is paired with a classical verse that surfaces once its paint has dried away.
+const paintings = [
+  {
+    file: "cherry-tree.jpg",
+    original: "久方の　光のどけき\n春の日に　しづ心なく\n花の散るらむ",
+    translation: "On a spring day\nsteeped in tranquil light,\nwhy must the blossoms\nscatter with such restless hearts?",
+    author: "Ki no Tomonori · Kokinshū",
+  },
+  {
+    file: "daoist-pine-sage.jpg",
+    original: "この道や\n行く人なしに\n秋の暮",
+    translation: "Along this road\nnot one traveler goes:\nautumn dusk.",
+    author: "Matsuo Bashō",
+  },
+  {
+    file: "daoist-waterfall-hermitage.jpg",
+    original: "ゆく河の流れは絶えずして\nしかももとの水にあらず",
+    translation: "The flowing river never ceases,\nyet it is never the same water.",
+    author: "Kamo no Chōmei · Hōjōki",
+  },
+  {
+    file: "daoist-crane-lotus.jpg",
+    original: "露の世は\n露の世ながら\nさりながら",
+    translation: "This world of dew\nis a world of dew,\nand yet, and yet…",
+    author: "Kobayashi Issa",
+  },
+  {
+    file: "daoist-river-gorge.jpg",
+    original: "五月雨を\nあつめて早し\n最上川",
+    translation: "Gathering in\nthe early summer rains,\nswift Mogami River.",
+    author: "Matsuo Bashō",
+  },
+  {
+    file: "daoist-moon-gate.jpg",
+    original: "盗人に\n取り残されし\n窓の月",
+    translation: "Left behind\nby the thief:\nthe moon in the window.",
+    author: "Ryōkan",
+  },
+];
+const revealSources = paintings.map(({ file }) => assetPath(file));
+const revealImages = revealSources.map(() => {
   const artwork = new Image();
-  artwork.src = source;
+  artwork.decoding = "async";
   return artwork;
 });
+// Load the first painting straight away and the rest once it has arrived.
+revealImages[0].src = revealSources[0];
+revealImages[0].addEventListener(
+  "load",
+  () => revealImages.forEach((artwork, index) => {
+    if (index > 0) artwork.src = revealSources[index];
+  }),
+  { once: true },
+);
 let revealIndex = 0;
 let image = revealImages[revealIndex];
 paper.style.setProperty("--fude-image", `url("${assetPath("fude-brush.png")}")`);
@@ -40,10 +87,13 @@ paper.style.setProperty("--paper-image", `url("${assetPath("watercolor-paper.jpg
 
 const washTexture = new Image();
 washTexture.src = assetPath("watercolor-wash-texture.jpg");
-const generalWashShape = new Image();
-generalWashShape.src = assetPath("general-wash-shape.jpg");
-let brushStampReady = false;
+const paperTexture = new Image();
+paperTexture.src = assetPath("watercolor-paper.jpg");
 let washPatternReady = false;
+let washPattern = null;
+let washMaskPattern = null;
+let canvasIsClear = true;
+let verseTimer = 0;
 
 let width = 0;
 let height = 0;
@@ -52,23 +102,79 @@ let drawing = false;
 let hasPainted = false;
 let lastPoint = null;
 let lastMoveAt = 0;
-let lastBleedAt = 0;
+let lastSampleAt = 0;
 let lastRenderAt = 0;
-let brushAngle = -0.55;
-let targetBrushAngle = -0.55;
 let lastCursorFrameAt = 0;
 let cycleHasPaint = false;
-let marks = [];
 let imageRect = { x: 0, y: 0, width: 0, height: 0 };
 
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-const DRYING_MULTIPLIER = 1.5;
-const DRYING_LIFE = 7200 * DRYING_MULTIPLIER;
-const BRUSH_TURN_SPEED = 3.2;
+
+// ---- Wet paper ---------------------------------------------------------------
+// The sheet is a coarse grid. Each cell holds standing water, pigment suspended in that
+// water, and pigment that has settled into the fibres. Water seeps into its neighbours but
+// only crosses onto dry paper where the fibres let it, so edges creep out raggedly and stop.
+// It evaporates fastest at the rim of a wash, so water flows outward to replace it and
+// carries pigment along, leaving a darker tide line. Once a cell is dry its pigment fades:
+// the painting dissolves as the paper dries, thin passages first, pooled edges last.
+const WET = 0.015;
+const EVAPORATION = 0.085;
+const ABSORPTION = 0.015;
+const SETTLING = 0.2;
+const FADE = 0.045;
+const FADE_PROPORTIONAL = 0.22;
+const PIGMENT_DRIFT = 0.5;
+const FRONT_PIGMENT = 0.45;
+const PIGMENT_LOAD = 0.7;
+const MAX_WATER = 1.6;
+const BRISTLE_COUNT = 22;
+
+let cell = 3;
+let gw = 0;
+let gh = 0;
+let water = null;
+let pigment = null;
+let deposit = null;
+let nextWater = null;
+let deltaPigment = null;
+let fibre = null;
+let wetThreshold = null;
+let dryness = null;
+let simImage = null;
+let sheenImage = null;
+let box = null;
+let renderedBox = null;
+
+// Brush state: how much paint is left, and how unevenly each bristle gives it up.
+const brush = { load: 1, angle: -Math.PI / 2, traveled: 0, phase: 0, speed: 0, bristles: [] };
+const REST_HANDLE = -1.12;
+const cursorState = { x: 0, t: 0, vx: 0, handle: REST_HANDLE, spin: 0, press: 0 };
+
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+const lerpAngle = (from, to, t) => from + Math.atan2(Math.sin(to - from), Math.cos(to - from)) * t;
 
 function seededNoise(x, y) {
   const value = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
   return value - Math.floor(value);
+}
+
+function hash(x, y, seed) {
+  const value = Math.sin(x * 127.1 + y * 311.7 + seed * 74.7) * 43758.5453;
+  return value - Math.floor(value);
+}
+
+function valueNoise(x, y, seed) {
+  const xi = Math.floor(x);
+  const yi = Math.floor(y);
+  const xf = x - xi;
+  const yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf);
+  const v = yf * yf * (3 - 2 * yf);
+  const a = hash(xi, yi, seed);
+  const b = hash(xi + 1, yi, seed);
+  const c = hash(xi, yi + 1, seed);
+  const d = hash(xi + 1, yi + 1, seed);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
 }
 
 function buildPaperGrain() {
@@ -91,50 +197,6 @@ function buildPaperGrain() {
   }
 }
 
-function buildGeneralWashStamp() {
-  if (!generalWashShape.naturalWidth) return;
-
-  const sourceCanvas = document.createElement("canvas");
-  const sourceCtx = sourceCanvas.getContext("2d", { willReadFrequently: true });
-  const size = 512;
-  sourceCanvas.width = size;
-  sourceCanvas.height = size;
-  sourceCtx.drawImage(generalWashShape, 0, 0, size, size);
-
-  const source = sourceCtx.getImageData(0, 0, size, size);
-  let minX = size;
-  let minY = size;
-  let maxX = 0;
-  let maxY = 0;
-
-  for (let index = 0; index < source.data.length; index += 4) {
-    const luminance = source.data[index] / 255;
-    const alpha = Math.round(Math.pow(Math.max(0, luminance - 0.035) / 0.965, 1.18) * 255);
-    source.data[index] = 0;
-    source.data[index + 1] = 0;
-    source.data[index + 2] = 0;
-    source.data[index + 3] = alpha;
-
-    if (alpha > 8) {
-      const pixel = index / 4;
-      const x = pixel % size;
-      const y = Math.floor(pixel / size);
-      minX = Math.min(minX, x);
-      minY = Math.min(minY, y);
-      maxX = Math.max(maxX, x);
-      maxY = Math.max(maxY, y);
-    }
-  }
-
-  sourceCtx.putImageData(source, 0, 0);
-  const cropWidth = Math.max(1, maxX - minX + 1);
-  const cropHeight = Math.max(1, maxY - minY + 1);
-  brushStampCanvas.width = cropWidth;
-  brushStampCanvas.height = cropHeight;
-  brushStampCtx.drawImage(sourceCanvas, minX, minY, cropWidth, cropHeight, 0, 0, cropWidth, cropHeight);
-  brushStampReady = true;
-}
-
 function buildWashPattern() {
   if (!washTexture.naturalWidth) return;
 
@@ -153,29 +215,132 @@ function buildWashPattern() {
   const mask = washMaskCtx.getImageData(0, 0, size, size);
   for (let index = 0; index < mask.data.length; index += 4) {
     const luminance = mask.data[index] / 255;
-    const pigment = 0.66 + (1 - luminance) * 0.34;
+    const pigmentAmount = 0.66 + (1 - luminance) * 0.34;
     mask.data[index] = 0;
     mask.data[index + 1] = 0;
     mask.data[index + 2] = 0;
-    mask.data[index + 3] = Math.round(pigment * 255);
+    mask.data[index + 3] = Math.round(pigmentAmount * 255);
   }
   washMaskCtx.putImageData(mask, 0, 0);
-  washPatternReady = true;
+  washPattern = ctx.createPattern(washPatternCanvas, "repeat");
+  washMaskPattern = maskCtx.createPattern(washMaskCanvas, "repeat");
+  washPatternReady = Boolean(washPattern && washMaskPattern);
+}
+
+// Fibre height decides where water can creep onto dry paper and where a dry brush catches;
+// a broader, slower noise makes some patches of the sheet dry sooner than others.
+function buildPaperFields() {
+  if (!fibre) return;
+  let sample = null;
+  let mean = 0;
+  if (paperTexture.naturalWidth) {
+    const sampleCanvas = document.createElement("canvas");
+    sampleCanvas.width = gw;
+    sampleCanvas.height = gh;
+    const sampleCtx = sampleCanvas.getContext("2d", { willReadFrequently: true });
+    drawCoverImage(sampleCtx, paperTexture, gw * cell, gh * cell, 1 / cell);
+    const data = sampleCtx.getImageData(0, 0, gw, gh).data;
+    sample = new Float32Array(gw * gh);
+    for (let i = 0; i < sample.length; i += 1) {
+      sample[i] = data[i * 4] / 255;
+      mean += sample[i];
+    }
+    mean /= sample.length;
+  }
+
+  for (let y = 0; y < gh; y += 1) {
+    for (let x = 0; x < gw; x += 1) {
+      const i = y * gw + x;
+      const px = x * cell;
+      const py = y * cell;
+      let height = valueNoise(px / 5, py / 5, 1) * 0.45
+        + valueNoise(px / 17, py / 17, 2) * 0.35
+        + valueNoise(px / 60, py / 60, 3) * 0.2;
+      if (sample) height = height * 0.72 + clamp(0.5 + (sample[i] - mean) * 4, 0, 1) * 0.28;
+      fibre[i] = height;
+      wetThreshold[i] = 0.2 + (1 - height) * 0.4 + (valueNoise(px / 9, py / 9, 4) - 0.5) * 0.16;
+      dryness[i] = 0.65 + valueNoise(px / 90, py / 90, 5) * 0.55 + valueNoise(px / 24, py / 24, 6) * 0.35;
+    }
+  }
+}
+
+function buildSimulation() {
+  const nextCell = clamp(Math.round(Math.sqrt((width * height) / 160000)), 2, 4);
+  const nextGw = Math.ceil(width / nextCell) + 2;
+  const nextGh = Math.ceil(height / nextCell) + 2;
+  if (water && nextCell === cell && nextGw === gw && nextGh === gh) return;
+
+  const previous = water ? { gw, gh, cell, water, pigment, deposit } : null;
+  cell = nextCell;
+  gw = nextGw;
+  gh = nextGh;
+  const size = gw * gh;
+  water = new Float32Array(size);
+  pigment = new Float32Array(size);
+  deposit = new Float32Array(size);
+  nextWater = new Float32Array(size);
+  deltaPigment = new Float32Array(size);
+  fibre = new Float32Array(size);
+  wetThreshold = new Float32Array(size);
+  dryness = new Float32Array(size);
+
+  // Keep any wet paint where it was when the window changes size.
+  box = null;
+  if (previous) {
+    for (let y = 1; y < gh - 1; y += 1) {
+      const oy = Math.min(previous.gh - 1, Math.round((y * cell) / previous.cell));
+      for (let x = 1; x < gw - 1; x += 1) {
+        const ox = Math.min(previous.gw - 1, Math.round((x * cell) / previous.cell));
+        const from = oy * previous.gw + ox;
+        const i = y * gw + x;
+        water[i] = previous.water[from];
+        pigment[i] = previous.pigment[from];
+        deposit[i] = previous.deposit[from];
+        if (water[i] || pigment[i] || deposit[i]) includeInBox(x, y, x, y);
+      }
+    }
+  }
+  renderedBox = null;
+
+  simCanvas.width = gw;
+  simCanvas.height = gh;
+  sheenCanvas.width = gw;
+  sheenCanvas.height = gh;
+  simImage = simCtx.createImageData(gw, gh);
+  sheenImage = sheenCtx.createImageData(gw, gh);
+  buildPaperFields();
+  canvasIsClear = false;
+}
+
+function includeInBox(x0, y0, x1, y1) {
+  if (!box) {
+    box = { x0, y0, x1, y1 };
+    return;
+  }
+  if (x0 < box.x0) box.x0 = x0;
+  if (y0 < box.y0) box.y0 = y0;
+  if (x1 > box.x1) box.x1 = x1;
+  if (y1 > box.y1) box.y1 = y1;
 }
 
 function resize() {
   const rect = canvas.getBoundingClientRect();
   dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  const sizeChanged = rect.width !== width || rect.height !== height;
   width = rect.width;
   height = rect.height;
 
-  canvas.width = Math.round(width * dpr);
-  canvas.height = Math.round(height * dpr);
-  maskCanvas.width = canvas.width;
-  maskCanvas.height = canvas.height;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  maskCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  buildPaperGrain();
+  if (sizeChanged || canvas.width !== Math.round(width * dpr)) {
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    maskCanvas.width = canvas.width;
+    maskCanvas.height = canvas.height;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    maskCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    buildPaperGrain();
+    buildSimulation();
+    canvasIsClear = false;
+  }
 
   const imageRatio = image.naturalWidth / image.naturalHeight || 1.6;
   const viewportRatio = width / height;
@@ -197,126 +362,319 @@ function setRevealImage(index) {
   resize();
 }
 
+function showVerse(index) {
+  const { original, translation, author } = paintings[index];
+  window.clearTimeout(verseTimer);
+  verseOriginal.textContent = original;
+  verseTranslation.textContent = translation;
+  verseAuthor.textContent = author;
+  verse.classList.remove("is-leaving");
+  verse.classList.add("is-visible");
+  verseTimer = window.setTimeout(() => verse.classList.remove("is-visible"), 11000);
+}
+
+function hideVerse() {
+  if (!verse.classList.contains("is-visible")) return;
+  window.clearTimeout(verseTimer);
+  verse.classList.add("is-leaving");
+  verse.classList.remove("is-visible");
+}
+
 function advanceRevealImage() {
+  showVerse(revealIndex);
   setRevealImage(revealIndex + 1);
   cycleHasPaint = false;
 }
 
+// ---- The brush -----------------------------------------------------------------
+function loadBrush() {
+  brush.load = 1;
+  brush.traveled = 0;
+  brush.speed = 0;
+  brush.phase = Math.random() * 100;
+  brush.bristles = Array.from({ length: BRISTLE_COUNT }, () => ({
+    dryness: Math.pow(Math.random(), 1.6) * 0.95,
+    flow: 0.8 + Math.random() * 0.4,
+  }));
+}
+
+function baseBrushWidth(pressure) {
+  return Math.min(width, height) * 0.085 * (0.62 + pressure * 0.55);
+}
+
+// Press the brush onto the paper at (x, y). `amount` is the water given to a cell under the
+// full belly of a loaded brush. `roundness` turns the flattened, travelling footprint into a
+// rounder blot for a brush that is resting in place.
+function stamp(x, y, angle, brushWidth, amount, roundness = 0) {
+  if (!water || amount <= 0) return;
+  const halfW = Math.max(cell, brushWidth / 2);
+  const halfL = roundness ? halfW * roundness : Math.max(cell * 1.2, halfW * 0.44);
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const reach = Math.max(halfW, halfL) + cell;
+  const gx0 = Math.max(1, Math.floor((x - reach) / cell));
+  const gx1 = Math.min(gw - 2, Math.ceil((x + reach) / cell));
+  const gy0 = Math.max(1, Math.floor((y - reach) / cell));
+  const gy1 = Math.min(gh - 2, Math.ceil((y + reach) / cell));
+  if (gx0 > gx1 || gy0 > gy1) return;
+
+  let touched = false;
+  for (let gy = gy0; gy <= gy1; gy += 1) {
+    for (let gx = gx0; gx <= gx1; gx += 1) {
+      const dx = gx * cell - x;
+      const dy = gy * cell - y;
+      const along = (dx * cos + dy * sin) / halfL;
+      const across = (-dx * sin + dy * cos) / halfW;
+      const r = along * along + across * across;
+      const i = gy * gw + gx;
+      const limit = 0.8 + fibre[i] * 0.2;
+      if (r >= limit) continue;
+
+      const profile = Math.min(1, (1 - r / limit) * 2.4);
+      const bristleIndex = clamp(Math.floor((across + 1) * 0.5 * BRISTLE_COUNT), 0, BRISTLE_COUNT - 1);
+      const bristle = brush.bristles[bristleIndex];
+      const wet = clamp(brush.load * 1.5 - bristle.dryness * (1 - brush.load) * 1.4, 0, 1) * bristle.flow;
+      if (wet <= 0.01) continue;
+      // A nearly dry brush only catches the raised tooth of the paper.
+      const contact = wet < 0.6 ? clamp((fibre[i] - (1 - wet * 1.55)) * 5, 0, 1) : 1;
+      const added = amount * profile * wet * contact;
+      if (added <= 0.0005) continue;
+
+      // Fresh water lifts a little of the pigment that had already settled.
+      const lifted = deposit[i] * Math.min(0.35, added * 0.5);
+      deposit[i] -= lifted;
+      pigment[i] = Math.min(2.4, pigment[i] + lifted + added * PIGMENT_LOAD * (0.85 + fibre[i] * 0.3));
+      water[i] = Math.min(MAX_WATER, water[i] + added);
+      touched = true;
+    }
+  }
+
+  if (touched) {
+    includeInBox(gx0, gy0, gx1, gy1);
+    cycleHasPaint = true;
+    canvasIsClear = false;
+  }
+}
+
+function paintSegment(from, to, elapsed) {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const distance = Math.hypot(dx, dy);
+  if (distance < 0.5) return;
+
+  const speed = distance / Math.max(elapsed, 1);
+  brush.speed += (speed - brush.speed) * 0.3;
+  brush.angle = lerpAngle(brush.angle, Math.atan2(dy, dx), brush.traveled ? 0.5 : 1);
+
+  const spacing = Math.max(1, cell * 0.75);
+  const steps = Math.ceil(distance / spacing);
+  const stepLength = distance / steps;
+  const minDim = Math.min(width, height);
+  const speedNarrow = clamp(1.12 - brush.speed * 0.28, 0.62, 1.12);
+  const speedFlow = clamp(1.15 - brush.speed * 0.22, 0.6, 1.15);
+
+  for (let step = 1; step <= steps; step += 1) {
+    const t = step / steps;
+    const pressure = from.pressure + (to.pressure - from.pressure) * t;
+    brush.traveled += stepLength;
+    // The brush settles onto the paper over its first stroke-width, and the hand never holds
+    // a perfectly even line.
+    const landing = Math.min(1, 0.45 + brush.traveled / (minDim * 0.08));
+    const wobble = 1
+      + 0.07 * Math.sin(brush.traveled * 0.021 + brush.phase)
+      + 0.05 * Math.sin(brush.traveled * 0.057 + brush.phase * 1.7);
+    const brushWidth = baseBrushWidth(pressure) * speedNarrow * wobble * landing;
+    const halfL = Math.max(cell * 1.2, brushWidth * 0.22);
+    const amount = (1.05 * spacing) / (2 * halfL) * speedFlow;
+    stamp(from.x + dx * t, from.y + dy * t, brush.angle, brushWidth, amount);
+    brush.load = Math.max(0.2, brush.load - (stepLength / (minDim * 5.5)) * (0.7 + pressure * 0.5));
+  }
+}
+
+// A brush resting on wet paper keeps feeding it, and the wash blooms outward.
+function holdBrush(now, dt) {
+  const held = Math.min(1, (now - lastMoveAt) / 2500);
+  const brushWidth = baseBrushWidth(lastPoint.pressure) * (0.62 + held * 0.2);
+  stamp(lastPoint.x, lastPoint.y, brush.angle, brushWidth, dt * (0.5 + held * 0.4), 0.85);
+  brush.load = Math.max(0.2, brush.load - dt * 0.025);
+}
+
+// ---- Water moving and drying ---------------------------------------------------
+function simulate(dt) {
+  const pace = reducedMotion.matches ? 0.6 : 1;
+  const substeps = clamp(Math.ceil(dt / 0.017), 1, 4);
+  const h = (dt / substeps) * pace;
+  for (let s = 0; s < substeps && box; s += 1) step(h);
+}
+
+function step(h) {
+  const x0 = Math.max(1, box.x0 - 1);
+  const y0 = Math.max(1, box.y0 - 1);
+  const x1 = Math.min(gw - 3, box.x1);
+  const y1 = Math.min(gh - 3, box.y1);
+  const kWet = Math.min(0.2, 9 * h);
+  const kDry = Math.min(0.2, 6 * h);
+
+  for (let y = y0; y <= y1 + 1; y += 1) {
+    nextWater.fill(0, y * gw + x0, y * gw + x1 + 2);
+    deltaPigment.fill(0, y * gw + x0, y * gw + x1 + 2);
+  }
+
+  // Water exchanged with the right and lower neighbour of every cell.
+  for (let y = y0; y <= y1; y += 1) {
+    for (let x = x0; x <= x1; x += 1) {
+      const i = y * gw + x;
+      const wi = water[i];
+      for (let n = 0; n < 2; n += 1) {
+        const j = n === 0 ? i + 1 : i + gw;
+        const wj = water[j];
+        if (wi <= WET && wj <= WET) continue;
+        let flow = 0;
+        let front = 1;
+        if (wi > WET && wj > WET) {
+          flow = kWet * (wi - wj);
+          front = PIGMENT_DRIFT;
+        } else if (wi > WET) {
+          const over = wi - wetThreshold[j];
+          if (over > 0) flow = kDry * over;
+          front = FRONT_PIGMENT;
+        } else {
+          const over = wj - wetThreshold[i];
+          if (over > 0) flow = -kDry * over;
+          front = FRONT_PIGMENT;
+        }
+        if (flow === 0) continue;
+        const carried = flow > 0 ? flow * (pigment[i] / wi) * front : flow * (pigment[j] / wj) * front;
+        nextWater[i] -= flow;
+        nextWater[j] += flow;
+        deltaPigment[i] -= carried;
+        deltaPigment[j] += carried;
+      }
+    }
+  }
+
+  for (let y = y0; y <= y1 + 1; y += 1) {
+    for (let i = y * gw + x0, end = y * gw + x1 + 1; i <= end; i += 1) {
+      water[i] = Math.max(0, water[i] + nextWater[i]);
+      pigment[i] = Math.max(0, pigment[i] + deltaPigment[i]);
+    }
+  }
+
+  // Evaporation (faster at the rim of a wash), settling, and fading once dry.
+  for (let y = y0; y <= y1 + 1; y += 1) {
+    for (let x = x0; x <= x1 + 1; x += 1) {
+      const i = y * gw + x;
+      let w = water[i];
+      if (w > 0) {
+        let dryNeighbours = 0;
+        if (water[i - 1] <= WET) dryNeighbours += 1;
+        if (water[i + 1] <= WET) dryNeighbours += 1;
+        if (water[i - gw] <= WET) dryNeighbours += 1;
+        if (water[i + gw] <= WET) dryNeighbours += 1;
+        w -= EVAPORATION * h * dryness[i] * (1 + 0.3 * dryNeighbours) + ABSORPTION * h;
+      }
+      nextWater[i] = Math.max(0, w);
+    }
+  }
+
+  let nx0 = gw;
+  let ny0 = gh;
+  let nx1 = -1;
+  let ny1 = -1;
+  for (let y = y0; y <= y1 + 1; y += 1) {
+    for (let x = x0; x <= x1 + 1; x += 1) {
+      const i = y * gw + x;
+      let w = nextWater[i];
+      let p = pigment[i];
+      let d = deposit[i];
+      if (w > WET * 0.5) {
+        const settled = p * SETTLING * h * (1.3 - fibre[i]);
+        p -= settled;
+        d += settled;
+      } else {
+        w = 0;
+        d += p;
+        p = 0;
+        if (d > 0) {
+          d -= (FADE + d * FADE_PROPORTIONAL) * h * (0.6 + dryness[i] * 0.5);
+          if (d < 0.004) d = 0;
+        }
+      }
+      water[i] = w;
+      pigment[i] = p;
+      deposit[i] = d;
+      if (w > 0 || p > 0 || d > 0) {
+        if (x < nx0) nx0 = x;
+        if (x > nx1) nx1 = x;
+        if (y < ny0) ny0 = y;
+        if (y > ny1) ny1 = y;
+      }
+    }
+  }
+  box = nx1 >= 0 ? { x0: nx0, y0: ny0, x1: nx1, y1: ny1 } : null;
+}
+
+function unionBox(a, b) {
+  if (!a) return b ? { ...b } : null;
+  if (!b) return { ...a };
+  return {
+    x0: Math.min(a.x0, b.x0),
+    y0: Math.min(a.y0, b.y0),
+    x1: Math.max(a.x1, b.x1),
+    y1: Math.max(a.y1, b.y1),
+  };
+}
+
+function renderSimulation() {
+  const region = unionBox(renderedBox, box);
+  renderedBox = box ? { ...box } : null;
+  if (!region) return;
+  const alpha = simImage.data;
+  const sheen = sheenImage.data;
+  for (let y = region.y0; y <= region.y1; y += 1) {
+    for (let x = region.x0; x <= region.x1; x += 1) {
+      const i = y * gw + x;
+      const o = i * 4;
+      const amount = pigment[i] + deposit[i];
+      const w = Math.min(1, water[i]);
+      let a = 0;
+      if (amount > 0.012) {
+        const edge = Math.min(1, (amount - 0.012) / 0.07);
+        // Wet paint reads a shade deeper than the same paint once dry.
+        a = (1 - Math.exp(-2.4 * amount * (1 + 0.15 * w))) * edge * edge * (3 - 2 * edge);
+      }
+      alpha[o + 3] = a * 255;
+      sheen[o] = 62;
+      sheen[o + 1] = 55;
+      sheen[o + 2] = 46;
+      sheen[o + 3] = w * 13;
+    }
+  }
+  simCtx.putImageData(simImage, 0, 0);
+  sheenCtx.putImageData(sheenImage, 0, 0);
+}
+
+// ---- Pointer --------------------------------------------------------------------
 function eventPoint(event) {
   const rect = canvas.getBoundingClientRect();
   return {
     x: event.clientX - rect.left,
     y: event.clientY - rect.top,
-    pressure: event.pressure || 0.5,
+    pressure: event.pointerType === "pen" ? event.pressure || 0.5 : 0.5,
   };
 }
 
-function createBristles(count, speed) {
-  return Array.from({ length: count }, (_, index) => {
-    const edge = Math.abs(index / Math.max(1, count - 1) - 0.5) * 2;
-    return {
-      offset: index / Math.max(1, count - 1) - 0.5 + (Math.random() - 0.5) * 0.055,
-      width: 0.55 + Math.random() * 2.2 * (1 - edge * 0.48),
-      alpha: (0.3 + Math.random() * 0.7) * (1 - edge * 0.58),
-      edge,
-      lag: Math.random() * Math.min(13, 3 + speed * 7),
-      jitter: (Math.random() - 0.5) * 4,
-      dry: Math.random() < Math.min(0.12, 0.025 + speed * 0.055),
-      dash: 1.5 + Math.random() * 3,
-      gap: 2 + Math.random() * 4,
-      phase: Math.random() * 8,
-    };
-  });
-}
-
-function createFeathers() {
-  return Array.from({ length: 3 }, () => ({
-    offset: (Math.random() - 0.5) * 0.82,
-    width: 0.54 + Math.random() * 0.58,
-    alpha: 0.04 + Math.random() * 0.075,
-    bend: (Math.random() - 0.5) * 0.56,
-  }));
-}
-
-function createBackruns(brushWidth) {
-  if (Math.random() > 0.32) return [];
-  return Array.from({ length: Math.random() > 0.78 ? 2 : 1 }, () => ({
-    along: 0.15 + Math.random() * 0.7,
-    offset: (Math.random() - 0.5) * brushWidth * 0.52,
-    radius: brushWidth * (0.18 + Math.random() * 0.25),
-    strength: 0.045 + Math.random() * 0.055,
-    wobble: Math.random() * Math.PI,
-  }));
-}
-
-function addMark(from, to, pressure, speed, isTouch = false) {
-  const base = Math.min(width, height) * 0.094;
-  const brushWidth = base * (0.7 + pressure * 0.5) * Math.max(0.72, 1.08 - speed * 0.42);
-  const dx = to.x - from.x;
-  const dy = to.y - from.y;
-  const distance = Math.hypot(dx, dy);
-  const angle = distance > 0.1 ? Math.atan2(dy, dx) : -Math.PI / 2;
-  const now = performance.now();
-  const life = reducedMotion.matches ? 18000 : DRYING_LIFE;
-  cycleHasPaint = true;
-
-  marks.push({
-    from,
-    to,
-    angle,
-    width: brushWidth,
-    born: now,
-    life,
-    wash: 0.22 + Math.random() * 0.14,
-    stampOpacity: 0.13 + Math.random() * 0.12,
-    stampRotation: (Math.random() - 0.5) * 0.34,
-    stampScaleX: 1.18 + Math.random() * 0.38,
-    stampScaleY: 0.78 + Math.random() * 0.28,
-    stampOffset: (Math.random() - 0.5) * brushWidth * 0.24,
-    isTouch,
-    feathers: createFeathers(),
-    backruns: createBackruns(brushWidth),
-    bristles: createBristles(Math.min(18, Math.round(brushWidth / 4.8)), speed),
-  });
-}
-
-function drawGeneralWashStamp(mark, alpha) {
-  if (!brushStampReady) return;
-
-  const normalX = -Math.sin(mark.angle);
-  const normalY = Math.cos(mark.angle);
-  const centerX = (mark.from.x + mark.to.x) / 2 + normalX * mark.stampOffset;
-  const centerY = (mark.from.y + mark.to.y) / 2 + normalY * mark.stampOffset;
-  const stampWidth = mark.width * mark.stampScaleX;
-  const stampHeight = mark.width * mark.stampScaleY;
-
-  maskCtx.save();
-  maskCtx.translate(centerX, centerY);
-  maskCtx.rotate(mark.angle + mark.stampRotation);
-  maskCtx.globalAlpha = alpha * mark.stampOpacity;
-  maskCtx.drawImage(brushStampCanvas, -stampWidth / 2, -stampHeight / 2, stampWidth, stampHeight);
-  maskCtx.restore();
-}
-
-function paintBetween(from, to, elapsed) {
-  const dx = to.x - from.x;
-  const dy = to.y - from.y;
-  const distance = Math.hypot(dx, dy);
-  const spacing = Math.max(9, Math.min(width, height) * 0.013);
-  const steps = Math.max(1, Math.ceil(distance / spacing));
-  const speed = distance / Math.max(elapsed, 1);
-  let previous = from;
-
-  for (let i = 1; i <= steps; i += 1) {
-    const t = i / steps;
-    const point = {
-      x: from.x + dx * t,
-      y: from.y + dy * t,
-    };
-    const pressure = from.pressure + (to.pressure - from.pressure) * t;
-    addMark(previous, point, pressure, speed);
-    previous = point;
+function trackCursor(point, event) {
+  fudeCursor.style.setProperty("--x", `${point.x}px`);
+  fudeCursor.style.setProperty("--y", `${point.y}px`);
+  fudeCursor.classList.toggle("is-visible", event.pointerType !== "touch");
+  const elapsed = (event.timeStamp - cursorState.t) / 1000;
+  if (cursorState.t && elapsed > 0.001 && elapsed < 0.2) {
+    const velocity = (point.x - cursorState.x) / elapsed;
+    cursorState.vx += (velocity - cursorState.vx) * 0.3;
   }
+  cursorState.x = point.x;
+  cursorState.t = event.timeStamp;
 }
 
 function begin(event) {
@@ -324,48 +682,47 @@ function begin(event) {
   hasPainted = true;
   paper.classList.add("is-painting");
   hint.classList.add("is-hidden");
-  canvas.setPointerCapture(event.pointerId);
+  hideVerse();
+  try {
+    canvas.setPointerCapture(event.pointerId);
+  } catch {
+    // Pointer capture is a nicety; painting works without it.
+  }
   lastPoint = eventPoint(event);
-  fudeCursor.style.setProperty("--x", `${lastPoint.x}px`);
-  fudeCursor.style.setProperty("--y", `${lastPoint.y}px`);
-  fudeCursor.classList.toggle("is-visible", event.pointerType !== "touch");
+  trackCursor(lastPoint, event);
   lastMoveAt = performance.now();
-  lastBleedAt = lastMoveAt;
-  addMark(
-    { x: lastPoint.x, y: lastPoint.y + 1 },
-    { x: lastPoint.x, y: lastPoint.y - 1 },
-    lastPoint.pressure,
-    0,
-    true,
-  );
+  lastSampleAt = event.timeStamp;
+  loadBrush();
+  // Touching down leaves a soft blot before the stroke starts to travel.
+  stamp(lastPoint.x, lastPoint.y, brush.angle, baseBrushWidth(lastPoint.pressure) * 0.55, 0.3, 0.9);
 }
 
 function move(event) {
   const point = eventPoint(event);
-  fudeCursor.style.setProperty("--x", `${point.x}px`);
-  fudeCursor.style.setProperty("--y", `${point.y}px`);
-  fudeCursor.classList.toggle("is-visible", event.pointerType !== "touch");
+  trackCursor(point, event);
+  if (!drawing || !lastPoint) return;
 
-  if (!drawing || !lastPoint) {
-    return;
+  const coalesced = event.getCoalescedEvents ? event.getCoalescedEvents() : [];
+  const samples = coalesced.length ? coalesced : [event];
+  let moved = false;
+  for (const sample of samples) {
+    const next = eventPoint(sample);
+    if (Math.hypot(next.x - lastPoint.x, next.y - lastPoint.y) < 0.7) continue;
+    paintSegment(lastPoint, next, sample.timeStamp - lastSampleAt);
+    lastPoint = next;
+    lastSampleAt = sample.timeStamp;
+    moved = true;
   }
-  const now = performance.now();
-  const distance = Math.hypot(point.x - lastPoint.x, point.y - lastPoint.y);
-  if (distance < 0.7) return;
-  if (distance > 3.5) {
-    // The handle leads with the stroke, dragging the bristle tip exactly 180deg behind it.
-    targetBrushAngle = Math.atan2(point.y - lastPoint.y, point.x - lastPoint.x) + Math.PI;
-  }
-  paintBetween(lastPoint, point, now - lastMoveAt);
-  lastPoint = point;
-  lastMoveAt = now;
-  lastBleedAt = now;
+  if (moved) lastMoveAt = performance.now();
 }
 
 function end(event) {
+  if (drawing && lastPoint) {
+    // Lifting the brush leaves a small bead of water that pools where it left the paper.
+    stamp(lastPoint.x, lastPoint.y, brush.angle, baseBrushWidth(lastPoint.pressure) * 0.45, 0.3 * brush.load, 0.8);
+  }
   drawing = false;
   lastPoint = null;
-  lastBleedAt = 0;
   paper.classList.remove("is-painting");
   fudeCursor.classList.remove("is-pressed");
   if (event.pointerId !== undefined && canvas.hasPointerCapture(event.pointerId)) {
@@ -373,158 +730,58 @@ function end(event) {
   }
 }
 
-function addBleed(point, now) {
-  const held = Math.min(1, (now - lastMoveAt) / 2400);
-  const radius = Math.min(width, height) * (0.034 + held * 0.068);
-  const life = reducedMotion.matches ? 18000 : DRYING_LIFE;
-  cycleHasPaint = true;
-  marks.push({
-    from: { x: point.x, y: point.y },
-    to: { x: point.x, y: point.y },
-    angle: -Math.PI / 2,
-    width: radius * (1.28 + Math.random() * 0.34),
-    born: now,
-    life,
-    wash: 0.24 + held * 0.3,
-    isTouch: true,
-    isBleed: true,
-    bloom: 0.48 + held * 0.34,
-    wobble: Math.random() * Math.PI * 2,
-    bristles: [],
-  });
-}
-
-function markOpacity(mark, now) {
-  const age = (now - mark.born) / mark.life;
-  if (age >= 1) return { age, alpha: 0 };
-  const fade = age < 0.62 ? 1 : 1 - (age - 0.62) / 0.38;
-  return { age, alpha: Math.max(0, fade) };
-}
-
-function drawWash(mark, alpha) {
-  const normalX = -Math.sin(mark.angle);
-  const normalY = Math.cos(mark.angle);
-
-  maskCtx.save();
-  maskCtx.lineCap = "round";
-  maskCtx.lineJoin = "round";
-  for (let wash = 0; wash < 3; wash += 1) {
-    maskCtx.strokeStyle = `rgba(0,0,0,${alpha * mark.wash * (0.42 - wash * 0.075)})`;
-    maskCtx.lineWidth = mark.width * (0.74 + wash * 0.25);
-    maskCtx.beginPath();
-    maskCtx.moveTo(mark.from.x, mark.from.y);
-    maskCtx.lineTo(mark.to.x, mark.to.y);
-    maskCtx.stroke();
-  }
-
-  for (const feather of mark.feathers) {
-    const offset = feather.offset * mark.width;
-    const fromX = mark.from.x + normalX * offset;
-    const fromY = mark.from.y + normalY * offset;
-    const toX = mark.to.x + normalX * offset;
-    const toY = mark.to.y + normalY * offset;
-    const midX = (fromX + toX) / 2 + normalX * feather.bend * mark.width;
-    const midY = (fromY + toY) / 2 + normalY * feather.bend * mark.width;
-    maskCtx.strokeStyle = `rgba(0,0,0,${alpha * feather.alpha})`;
-    maskCtx.lineWidth = mark.width * feather.width;
-    maskCtx.beginPath();
-    maskCtx.moveTo(fromX, fromY);
-    maskCtx.quadraticCurveTo(midX, midY, toX, toY);
-    maskCtx.stroke();
-  }
-
-  maskCtx.restore();
-}
-
-function drawBristles(mark, alpha) {
-  const normalX = -Math.sin(mark.angle);
-  const normalY = Math.cos(mark.angle);
-  const tangentX = Math.cos(mark.angle);
-  const tangentY = Math.sin(mark.angle);
-
-  maskCtx.save();
-  maskCtx.lineCap = "round";
-
-  for (const bristle of mark.bristles) {
-    const offset = bristle.offset * mark.width;
-    const startX = mark.from.x + normalX * offset - tangentX * bristle.lag;
-    const startY = mark.from.y + normalY * offset - tangentY * bristle.lag;
-    const endX = mark.to.x + normalX * (offset + bristle.jitter);
-    const endY = mark.to.y + normalY * (offset + bristle.jitter);
-    const midX = (startX + endX) / 2 + normalX * bristle.jitter * 0.7;
-    const midY = (startY + endY) / 2 + normalY * bristle.jitter * 0.7;
-
-    maskCtx.strokeStyle = `rgba(0,0,0,${alpha * bristle.alpha})`;
-    maskCtx.lineWidth = bristle.width;
-    maskCtx.setLineDash(bristle.dry ? [bristle.dash, bristle.gap] : []);
-    maskCtx.lineDashOffset = bristle.phase;
-    maskCtx.beginPath();
-    maskCtx.moveTo(startX, startY);
-    maskCtx.quadraticCurveTo(midX, midY, endX, endY);
-    maskCtx.stroke();
-  }
-
-  maskCtx.setLineDash([]);
-  maskCtx.restore();
-}
-
-function drawBackruns(mark, age, alpha) {
-  if (age < 0.22 || age > 0.78) return;
-  const normalX = -Math.sin(mark.angle);
-  const normalY = Math.cos(mark.angle);
-  const development = Math.sin(((age - 0.22) / 0.56) * Math.PI);
-
-  maskCtx.save();
-  for (const backrun of mark.backruns) {
-    const x = mark.from.x + (mark.to.x - mark.from.x) * backrun.along + normalX * backrun.offset;
-    const y = mark.from.y + (mark.to.y - mark.from.y) * backrun.along + normalY * backrun.offset;
-    const radius = backrun.radius * (0.72 + development * 0.42);
-    maskCtx.strokeStyle = `rgba(0,0,0,${alpha * backrun.strength * development})`;
-    maskCtx.lineWidth = Math.max(0.8, radius * 0.12);
-    maskCtx.beginPath();
-    maskCtx.ellipse(x, y, radius, radius * (0.72 + Math.sin(backrun.wobble) * 0.12), backrun.wobble, 0, Math.PI * 2);
-    maskCtx.stroke();
-  }
-  maskCtx.restore();
-}
-
-function drawTouch(mark, alpha) {
-  const age = (performance.now() - mark.born) / mark.life;
-  const bloom = mark.isBleed ? mark.bloom + Math.min(age / 0.2, 1) * 0.2 : 0.46;
-  const radius = mark.width * bloom;
-  const gradient = maskCtx.createRadialGradient(mark.to.x, mark.to.y, radius * 0.05, mark.to.x, mark.to.y, radius);
-  gradient.addColorStop(0, `rgba(0,0,0,${alpha * (mark.isBleed ? mark.wash : 1)})`);
-  gradient.addColorStop(0.52, `rgba(0,0,0,${alpha * (mark.isBleed ? mark.wash * 0.7 : 0.55)})`);
-  gradient.addColorStop(0.78, `rgba(0,0,0,${alpha * (mark.isBleed ? mark.wash * 0.28 : 0.16)})`);
-  gradient.addColorStop(1, "rgba(0,0,0,0)");
-  maskCtx.fillStyle = gradient;
-  maskCtx.beginPath();
-  maskCtx.ellipse(
-    mark.to.x,
-    mark.to.y,
-    radius * (0.86 + Math.sin(mark.wobble || 0) * 0.08),
-    radius * (1 + Math.cos(mark.wobble || 0) * 0.08),
-    mark.wobble || 0,
-    0,
-    Math.PI * 2,
+// ---- Drawing --------------------------------------------------------------------
+function drawCoverImage(context, artwork, targetWidth, targetHeight, outputScale = 1) {
+  if (!artwork.naturalWidth) return;
+  const scale = Math.max(targetWidth / artwork.naturalWidth, targetHeight / artwork.naturalHeight);
+  const drawWidth = artwork.naturalWidth * scale;
+  const drawHeight = artwork.naturalHeight * scale;
+  context.drawImage(
+    artwork,
+    ((targetWidth - drawWidth) / 2) * outputScale,
+    ((targetHeight - drawHeight) / 2) * outputScale,
+    drawWidth * outputScale,
+    drawHeight * outputScale,
   );
-  maskCtx.fill();
 }
 
-function drawMask(now) {
-  maskCtx.clearRect(0, 0, width, height);
-  maskCtx.globalCompositeOperation = "source-over";
+function drawWashTexture(context, targetWidth, targetHeight) {
+  if (!washPatternReady) return;
 
-  for (const mark of marks) {
-    const { age, alpha } = markOpacity(mark, now);
-    if (alpha <= 0) continue;
-    if (mark.isTouch) drawTouch(mark, alpha);
-    if (mark.isBleed) continue;
-    drawGeneralWashStamp(mark, alpha);
-    drawWash(mark, alpha);
-    drawBristles(mark, alpha);
-    drawBackruns(mark, age, alpha);
-  }
+  context.save();
+  context.globalCompositeOperation = "multiply";
+  context.globalAlpha = 0.38;
+  context.fillStyle = washPattern;
+  context.fillRect(0, 0, targetWidth, targetHeight);
+  context.restore();
+}
+
+// The brush is held like a real one: the handle rests up and to the right, leans a little
+// into the direction of travel, sways back on a spring, and dips as it presses down.
+function animateBrush(now) {
+  const elapsed = lastCursorFrameAt ? Math.min((now - lastCursorFrameAt) / 1000, 0.05) : 0;
+  lastCursorFrameAt = now;
+  if (!elapsed) return;
+
+  cursorState.vx *= Math.exp(-elapsed * 5);
+  const lean = clamp(cursorState.vx / 1400, -1, 1) * 0.42;
+  const target = REST_HANDLE + lean;
+  const acceleration = 64 * (target - cursorState.handle) - 11 * cursorState.spin;
+  cursorState.spin += acceleration * elapsed;
+  cursorState.handle += cursorState.spin * elapsed;
+  cursorState.press += ((drawing ? 1 : 0) - cursorState.press) * Math.min(1, elapsed * 16);
+  fudeCursor.style.setProperty("--angle", `${cursorState.handle + Math.PI}rad`);
+  fudeCursor.style.setProperty("--squash", (1 - cursorState.press * 0.04).toFixed(4));
+}
+
+function composite() {
+  const offset = -cell / 2;
+  const span = { w: gw * cell, h: gh * cell };
+
+  maskCtx.clearRect(0, 0, width, height);
+  maskCtx.imageSmoothingEnabled = true;
+  maskCtx.imageSmoothingQuality = "high";
+  maskCtx.drawImage(simCanvas, offset, offset, span.w, span.h);
 
   maskCtx.save();
   maskCtx.globalCompositeOperation = "destination-out";
@@ -533,51 +790,25 @@ function drawMask(now) {
   maskCtx.restore();
 
   if (washPatternReady) {
-    const washMask = maskCtx.createPattern(washMaskCanvas, "repeat");
-    if (washMask) {
-      maskCtx.save();
-      maskCtx.globalCompositeOperation = "destination-in";
-      maskCtx.globalAlpha = 1;
-      maskCtx.fillStyle = washMask;
-      maskCtx.fillRect(0, 0, width, height);
-      maskCtx.restore();
-    }
+    maskCtx.save();
+    maskCtx.globalCompositeOperation = "destination-in";
+    maskCtx.fillStyle = washMaskPattern;
+    maskCtx.fillRect(0, 0, width, height);
+    maskCtx.restore();
   }
-}
 
-function drawCoverImage(context, artwork, targetWidth, targetHeight) {
-  if (!artwork.naturalWidth) return;
-  const scale = Math.max(targetWidth / artwork.naturalWidth, targetHeight / artwork.naturalHeight);
-  const drawWidth = artwork.naturalWidth * scale;
-  const drawHeight = artwork.naturalHeight * scale;
-  context.drawImage(artwork, (targetWidth - drawWidth) / 2, (targetHeight - drawHeight) / 2, drawWidth, drawHeight);
-}
+  ctx.clearRect(0, 0, width, height);
+  ctx.save();
+  ctx.drawImage(image, imageRect.x, imageRect.y, imageRect.width, imageRect.height);
+  drawWashTexture(ctx, width, height);
+  ctx.globalCompositeOperation = "destination-in";
+  ctx.drawImage(maskCanvas, 0, 0, width, height);
+  ctx.restore();
 
-function drawWashTexture(context, targetWidth, targetHeight) {
-  if (!washPatternReady) return;
-
-  const pattern = context.createPattern(washPatternCanvas, "repeat");
-  if (!pattern) return;
-
-  context.save();
-  context.globalCompositeOperation = "multiply";
-  context.globalAlpha = 0.38;
-  context.fillStyle = pattern;
-  context.fillRect(0, 0, targetWidth, targetHeight);
-  context.restore();
-}
-
-function animateBrush(now) {
-  const elapsed = lastCursorFrameAt ? Math.min((now - lastCursorFrameAt) / 1000, 0.05) : 0;
-  lastCursorFrameAt = now;
-
-  const delta = Math.atan2(
-    Math.sin(targetBrushAngle - brushAngle),
-    Math.cos(targetBrushAngle - brushAngle),
-  );
-  const turn = Math.sign(delta) * Math.min(Math.abs(delta), BRUSH_TURN_SPEED * elapsed);
-  brushAngle += turn;
-  fudeCursor.style.setProperty("--angle", `${brushAngle}rad`);
+  // Wet paper sits a touch darker than dry, so you can watch the water itself recede.
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(sheenCanvas, offset, offset, span.w, span.h);
 }
 
 function draw(now) {
@@ -585,47 +816,26 @@ function draw(now) {
   animateBrush(now);
 
   if (now - lastRenderAt < 32) return;
+  const dt = lastRenderAt ? Math.min((now - lastRenderAt) / 1000, 0.1) : 0.032;
   lastRenderAt = now;
 
-  const heldFor = now - lastMoveAt;
-  const bleedInterval = Math.max(110, 260 - heldFor * 0.045);
-  if (drawing && lastPoint && now - lastBleedAt > bleedInterval) {
-    addBleed(lastPoint, now);
-    lastBleedAt = now;
+  if (drawing && lastPoint && now - lastMoveAt > 70) holdBrush(now, dt);
+  if (box) simulate(dt);
+
+  if (!box) {
+    if (cycleHasPaint && !drawing) advanceRevealImage();
+    // Nothing wet on the paper: clear once, then rest until the next stroke.
+    if (!canvasIsClear) {
+      renderSimulation();
+      ctx.clearRect(0, 0, width, height);
+      canvasIsClear = true;
+    }
+    return;
   }
 
-  const markCountBeforeDrying = marks.length;
-  marks = marks.filter((mark) => now - mark.born < mark.life);
-  if (cycleHasPaint && markCountBeforeDrying > 0 && marks.length === 0) {
-    advanceRevealImage();
-  }
-  drawMask(now);
-
-  ctx.clearRect(0, 0, width, height);
-  ctx.save();
-  ctx.drawImage(image, imageRect.x, imageRect.y, imageRect.width, imageRect.height);
-  drawWashTexture(ctx, width, height);
-  ctx.globalCompositeOperation = "destination-in";
-  ctx.globalAlpha = 1;
-  ctx.drawImage(maskCanvas, 0, 0, width, height);
-  ctx.restore();
-
-  ctx.save();
-  ctx.lineCap = "round";
-  for (const mark of marks) {
-    if (mark.isBleed) continue;
-    const { age } = markOpacity(mark, now);
-    if (age > 0.18) continue;
-    const freshness = 1 - age / 0.18;
-    ctx.strokeStyle = `rgba(171, 107, 112, ${0.026 * freshness})`;
-    ctx.lineWidth = mark.width * (1.02 + age * 0.5);
-    ctx.beginPath();
-    ctx.moveTo(mark.from.x, mark.from.y);
-    ctx.lineTo(mark.to.x, mark.to.y);
-    ctx.stroke();
-  }
-  ctx.restore();
-
+  canvasIsClear = false;
+  renderSimulation();
+  composite();
 }
 
 canvas.addEventListener("pointerdown", begin);
@@ -642,11 +852,11 @@ canvas.addEventListener("pointerleave", (event) => {
 
 window.addEventListener("resize", resize);
 revealImages.forEach((artwork) => artwork.addEventListener("load", resize));
-generalWashShape.addEventListener("load", buildGeneralWashStamp);
 washTexture.addEventListener("load", buildWashPattern);
+paperTexture.addEventListener("load", buildPaperFields);
+loadBrush();
 setRevealImage(0);
 resize();
-buildGeneralWashStamp();
 buildWashPattern();
 requestAnimationFrame(draw);
 

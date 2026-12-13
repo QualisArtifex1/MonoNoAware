@@ -4,16 +4,51 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#fdfdfb" />
-    <title>もののあはれ</title>
+    <title>もののあはれ · Mono no Aware</title>
+    <meta
+      name="description"
+      content="An interactive watercolor meditation on mono no aware, the gentle sadness of passing things. Brush the paper to reveal a painting, then watch it dry away."
+    />
+    <meta property="og:title" content="もののあはれ · Mono no Aware" />
+    <meta
+      property="og:description"
+      content="Brush the paper to reveal a painting, then watch it dry away."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:image" content="https://qualisartifex1.github.io/MonoNoAware/assets/cherry-tree.jpg" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='6' y='6' width='52' height='52' rx='7' fill='%23b0463a'/%3E%3Ctext x='32' y='45' font-size='36' text-anchor='middle' fill='%23fdfdfb' font-family='serif'%3E%E5%93%80%3C/text%3E%3C/svg%3E"
+    />
     <link rel="stylesheet" href="./src/style.css" />
   </head>
   <body>
     <main class="paper" aria-label="An interactive watercolor meditation">
-      <canvas id="painting" aria-label="Brush gently across the paper to reveal the tree"></canvas>
+      <h1 class="visually-hidden">Mono no aware: the gentle sadness of passing things</h1>
+      <canvas
+        id="painting"
+        role="img"
+        aria-label="Brush gently across the paper to reveal a painting. It fades as the paint dries."
+      ></canvas>
 
-      <div class="title" aria-hidden="true">
-        <span>も</span><span>の</span><span>の</span><span>あ</span><span>は</span><span>れ</span>
+      <div class="title" tabindex="0" aria-describedby="title-gloss">
+        <span class="title-word" lang="ja"
+          ><span>も</span><span>の</span><span>の</span><span>あ</span><span>は</span><span>れ</span></span
+        >
+        <p class="gloss" id="title-gloss">
+          <em>mono no aware</em>
+          the gentle sadness of passing things
+        </p>
       </div>
+
+      <figure class="verse" aria-live="polite">
+        <p class="verse-original" lang="ja"></p>
+        <div class="verse-english">
+          <p class="verse-translation"></p>
+          <figcaption class="verse-author"></figcaption>
+        </div>
+      </figure>
 
       <p class="invitation">brush gently <i></i> beauty passes</p>
       <p class="hint" aria-live="polite">touch the paper</p>
